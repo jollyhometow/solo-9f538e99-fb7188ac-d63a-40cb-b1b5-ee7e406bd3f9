@@ -56,6 +56,8 @@
         <td>
           {% if f.revoked %}
             <span class="badge b-rev">已撤销</span>
+          {% elif item.self_reason == "missing_object" %}
+            <span class="badge b-rev">对象缺失 · 不可用</span>
           {% elif not item.available %}
             <span class="badge b-block">依赖阻断 ← {{ item.blocked_by }}</span>
           {% else %}

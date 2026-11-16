@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import os
 import sqlite3
 import tempfile
 
-from flask import current_app, g
+from flask import current_app
 
 from . import db
+
+try:  # POSIX advisory locks; the deployed container is Linux.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback, best effort
+    fcntl = None  # type: ignore[assignment]
 
 KINDS = ("raw", "cleaned", "summary")
 KIND_LABELS = {"raw": "原始测量", "cleaned": "清洗表", "summary": "批次汇总"}
@@ -22,8 +28,124 @@ class ServiceError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# CSV validation
+# Working-directory locks
+#
+# Every upload owns the lock on its own staging file descriptor for the whole
+# lifetime of the request (staging write -> validation -> promotion -> COMMIT).
+# The startup sweep only removes a candidate when it can acquire that lock
+# exclusively, which proves the owning request/process is gone.  A short-lived
+# shared-lock guard around staging-file *creation* closes the tiny window
+# between mkstemp() and flock(), during which a sweep could otherwise observe
+# an un-owned file.
 # ---------------------------------------------------------------------------
+
+def _maintenance_lock_path(staging_dir: str) -> str:
+    return os.path.join(
+        os.path.dirname(os.path.abspath(staging_dir)), ".maintenance.lock"
+    )
+
+
+@contextlib.contextmanager
+def _creation_guard(staging_dir: str):
+    """Shared lock: uploaders may create staging files concurrently."""
+    if fcntl is None:
+        yield
+        return
+    path = _maintenance_lock_path(staging_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _sweep_guard(staging_dir: str):
+    """Exclusive lock held while scanning staging: no new file may be created
+    behind the sweep's back.  Slow uploads already own their own per-file
+    locks and are not blocked by this guard."""
+    if fcntl is None:
+        yield
+        return
+    path = _maintenance_lock_path(staging_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _acquire_upload_lock(fd: int) -> None:
+    """Mark this upload as live.  Never blocks: we just created the file."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _try_acquire_sweep_lock(fd: int) -> bool:
+    """True iff no live owner holds the file (safe to delete)."""
+    if fcntl is None:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    except OSError:
+        # Filesystems without flock support: fail closed (do not delete).
+        current_app.logger.warning("无法获取清理锁，跳过候选文件", exc_info=True)
+        return False
+
+
+def _same_file(fd: int, path: str) -> bool:
+    """Guard against deleting a path that was renamed/replaced since open."""
+    try:
+        opened = os.fstat(fd)
+        current = os.stat(path)
+    except OSError:
+        return False
+    return (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
+
+
+def _unlink_if_owned(path: str, lock_fd: int | None) -> bool:
+    """Remove *path* only if it is still the object we hold locked.
+
+    Ownership is proven by the exclusive flock we keep on *lock_fd* from
+    staging through COMMIT, not by inode number alone (the kernel can recycle
+    inode numbers after an unlink).  A second open+flock in this process would
+    deadlock against ourselves, so we re-use the held descriptor and compare
+    its identity with the current directory entry.
+    """
+    if lock_fd is None:
+        return False
+    try:
+        held = os.fstat(lock_fd)
+        current = os.stat(path)
+    except OSError:
+        return False
+    # nlink == 0 means our inode was already unlinked/replaced under this path.
+    if held.st_nlink == 0:
+        return False
+    if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+        return False
+    try:
+        os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        current_app.logger.exception("清理未提交对象失败: %s", path)
+        return False
+
 
 def validate_csv(path: str) -> None:
     """Reject anything that is not a well-formed, non-empty CSV file."""
@@ -87,11 +209,13 @@ def _normalise_parent_ids(raw: str) -> list[str]:
 def register_file(file_storage, kind: str, parent_ids_raw: str) -> str:
     """Validate, persist and register an upload as one atomic operation.
 
-    The bytes first land in a private staging directory.  Only after the CSV
-    content is validated and every declared parent is confirmed available do
-    we rename the file into the object store and commit the database
-    transaction.  Any failure rolls the database back and removes the staged /
-    promoted file, so no half-finished registration is ever visible.
+    The bytes first land in a private, *locked* staging file.  Only after the
+    CSV content is validated and every declared parent is confirmed available
+    do we rename the file into the object store and commit the database
+    transaction.  Any failure rolls the database back and removes only the
+    bytes this request actually promoted (matched by inode), so a late or
+    failed cleanup can never delete another request's staging file or a
+    registered object that reused the same ID.
     """
     if kind not in KINDS:
         raise ServiceError("文件类型无效")
@@ -113,11 +237,33 @@ def register_file(file_storage, kind: str, parent_ids_raw: str) -> str:
     os.makedirs(staging_dir, exist_ok=True)
     os.makedirs(storage_dir, exist_ok=True)
 
-    fd, tmp_path = tempfile.mkstemp(dir=staging_dir, prefix=".upload-")
+    tmp_path: str | None = None
     final_path: str | None = None
+    lock_fd: int | None = None
     committed = False
     digest = hashlib.sha256()
     size = 0
+    # Take the per-file upload lock *while* the file is being created so a
+    # concurrent startup sweep can never mistake it for abandoned debris.
+    with _creation_guard(staging_dir):
+        fd, tmp_path = tempfile.mkstemp(dir=staging_dir, prefix=".upload-")
+        try:
+            _acquire_upload_lock(fd)
+        except OSError:
+            os.close(fd)
+            os.unlink(tmp_path)
+            raise
+        # Keep a duplicate descriptor holding the *same* open file description
+        # (flock travels with the description, and closing a dup does not
+        # release it while another dup stays open).  The writer below may
+        # close its fd after the stream is drained; lock_fd keeps the lock
+        # alive continuously through validation, rename and COMMIT.
+        try:
+            lock_fd = os.dup(fd)
+        except OSError:
+            os.close(fd)
+            os.unlink(tmp_path)
+            raise
     try:
         with os.fdopen(fd, "wb") as out:
             while True:
@@ -146,10 +292,14 @@ def register_file(file_storage, kind: str, parent_ids_raw: str) -> str:
                     raise ServiceError(
                         f"父文件 {pid} 已被撤销，不能作为依赖登记"
                     )
+                if not db.object_present(prow):
+                    raise ServiceError(
+                        f"父文件 {pid} 的存储对象缺失，提交时父项必须可用"
+                    )
                 blocker, _, _ = db.find_blocking_ancestor(conn, pid)
                 if blocker is not None:
                     raise ServiceError(
-                        f"父文件 {pid} 因祖先 {blocker} 被撤销而不可用，"
+                        f"父文件 {pid} 因祖先 {blocker} 不可用，"
                         "不能作为依赖登记"
                     )
 
@@ -194,18 +344,27 @@ def register_file(file_storage, kind: str, parent_ids_raw: str) -> str:
     except sqlite3.Error as exc:
         raise ServiceError(f"数据库登记失败：{exc}") from exc
     finally:
-        # tmp_path: failed before promotion.  final_path: promotion
-        # succeeded but the transaction did not commit -> remove orphan.
-        # On successful commit the object must be preserved.
-        cleanup = [tmp_path]
-        if not committed and final_path is not None:
-            cleanup.append(final_path)
-        for path in cleanup:
-            if path and os.path.exists(path):
+        # Cleanup must happen while lock_fd (and thus our ownership proof) is
+        # still open, then the descriptor is released last.
+        try:
+            # Staging leftovers are ours: private, unpredictable mkstemp name.
+            if tmp_path and os.path.exists(tmp_path):
                 try:
-                    os.unlink(path)
+                    os.unlink(tmp_path)
                 except OSError:
-                    current_app.logger.exception("清理暂存文件失败: %s", path)
+                    current_app.logger.exception("清理暂存文件失败: %s", tmp_path)
+            # A promoted-but-uncommitted object may be removed only while we
+            # still hold its exclusive lock.  If another request has taken
+            # over the path, its lock blocks us and the object is preserved.
+            if not committed and final_path is not None:
+                if not _unlink_if_owned(final_path, lock_fd):
+                    if os.path.exists(final_path):
+                        current_app.logger.warning(
+                            "保留非本请求发布的对象，跳过清理: %s", final_path
+                        )
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
 
 
 # ---------------------------------------------------------------------------
@@ -264,27 +423,75 @@ def revoke_file(file_id: str, reason: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def sweep_working_dirs() -> None:
+    """Remove debris left by *exited* processes, never live uploads.
+
+    Staging: a ``.upload-*`` file is removed only when the sweep can take its
+    exclusive flock, i.e. no request in any process still owns it.  A slow
+    upload holds its own lock from creation to COMMIT and is therefore always
+    skipped.  Staging files of a process that died are unlocked and are swept
+    on the next startup.
+
+    Object store: entries are deleted only when they are not named by any
+    registered row *and* the sweep can take their exclusive lock.  A live
+    upload that has renamed its object but not yet committed owns the lock
+    (the lock travels with the inode across rename), so the startup sweep of a
+    second process sharing the volume cannot delete it.  Registered objects are
+    never deleted, even if a cleanup elsewhere failed.
+    """
     storage_dir = current_app.config["STORAGE_DIR"]
     staging_dir = current_app.config["STAGING_DIR"]
     for directory in (staging_dir, storage_dir):
         os.makedirs(directory, exist_ok=True)
 
-    for entry in os.listdir(staging_dir):
-        path = os.path.join(staging_dir, entry)
-        if entry.startswith(".upload-"):
-            try:
-                os.unlink(path)
-            except OSError:
-                current_app.logger.exception("清理暂存残留失败: %s", path)
+    with _sweep_guard(staging_dir):
+        for entry in os.listdir(staging_dir):
+            if not entry.startswith(".upload-"):
+                continue
+            path = os.path.join(staging_dir, entry)
+            _sweep_file(path, require_unregistered=False)
 
     conn = db.get_db()
     registered = {
         r["stored_name"] for r in conn.execute("SELECT stored_name FROM files")
     }
     for entry in os.listdir(storage_dir):
-        if entry not in registered:
-            try:
-                os.unlink(os.path.join(storage_dir, entry))
-                current_app.logger.warning("启动清理未登记的孤立文件: %s", entry)
-            except OSError:
-                current_app.logger.exception("清理孤立文件失败: %s", entry)
+        if entry in registered:
+            continue
+        path = os.path.join(storage_dir, entry)
+        if _sweep_file(path, require_unregistered=True):
+            current_app.logger.warning("启动清理未登记的孤立文件: %s", entry)
+
+
+def _sweep_file(path: str, *, require_unregistered: bool) -> bool:
+    """Delete *path* iff no live owner holds it.  Returns True when removed."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        current_app.logger.exception("清理残留失败（无法打开）: %s", path)
+        return False
+    try:
+        if not _same_file(fd, path):
+            return False  # renamed/replaced between listdir and open
+        if fcntl is not None:
+            if not _try_acquire_sweep_lock(fd):
+                # A live upload owns this inode; leave it alone.
+                return False
+        if require_unregistered:
+            conn = db.get_db()
+            entry = os.path.basename(path)
+            if conn.execute(
+                "SELECT 1 FROM files WHERE stored_name = ?", (entry,)
+            ).fetchone() is not None:
+                return False  # became registered after listing
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            current_app.logger.exception("清理残留失败: %s", path)
+            return False
+    finally:
+        os.close(fd)

@@ -47,11 +47,12 @@ def create_app(config: dict | None = None) -> Flask:
         blocked = db.blocked_by_map(conn)
         rows = []
         for row in files:
+            self_reason = db.unavailable_self_reason(row)
             rows.append(
                 {
                     "row": row,
-                    "available": (not row["revoked"])
-                    and row["id"] not in blocked,
+                    "available": self_reason is None and row["id"] not in blocked,
+                    "self_reason": self_reason,
                     "blocked_by": blocked.get(row["id"]),
                 }
             )
@@ -73,16 +74,22 @@ def create_app(config: dict | None = None) -> Flask:
         blocker, blocker_name, blocker_path = db.find_blocking_ancestor(
             conn, file_id
         )
-        available = (not row["revoked"]) and blocker is None
+        self_reason = db.unavailable_self_reason(row)
+        available = self_reason is None and blocker is None
         parents = db.list_parents(conn, file_id)
         blocked_map = db.blocked_by_map(conn)
-        blocked_parent_ids = {
-            p["id"] for p in parents if p["id"] in blocked_map
-        }
+
+        def status_of(related) -> str:
+            reason = db.unavailable_self_reason(related)
+            if reason is not None:
+                return reason
+            if related["id"] in blocked_map:
+                return "blocked"
+            return "ok"
+
+        parent_status = {p["id"]: status_of(p) for p in parents}
         children = db.list_children(conn, file_id)
-        blocked_child_ids = {
-            c["id"] for c in children if c["id"] in blocked_map
-        }
+        child_status = {c["id"]: status_of(c) for c in children}
         chains = [
             dict(r)
             for r in db.descendant_chains(conn, file_id)
@@ -93,13 +100,14 @@ def create_app(config: dict | None = None) -> Flask:
             "detail.html",
             row=row,
             available=available,
+            self_reason=self_reason,
             blocker=blocker,
             blocker_name=blocker_name,
             blocker_path=blocker_path,
             parents=parents,
             children=children,
-            blocked_parent_ids=blocked_parent_ids,
-            blocked_child_ids=blocked_child_ids,
+            parent_status=parent_status,
+            child_status=child_status,
             chains=chains,
             affected=affected,
             kind_labels=services.KIND_LABELS,
@@ -150,20 +158,24 @@ def create_app(config: dict | None = None) -> Flask:
         if row["revoked"]:
             flash(f"文件 {file_id} 已被撤销，禁止下载", "error")
             return redirect(url_for("file_detail", file_id=file_id))
-        blocker, blocker_name, _ = db.find_blocking_ancestor(conn, file_id)
-        if blocker is not None:
-            flash(
-                f"文件 {file_id} 的上游 {blocker}（{blocker_name}）"
-                "已被撤销，本文件禁止下载",
-                "error",
-            )
-            return redirect(url_for("file_detail", file_id=file_id))
         path = os.path.join(
             current_app.config["STORAGE_DIR"], row["stored_name"]
         )
         if not os.path.isfile(path):
-            # Should never happen: registration is atomic.  Fail closed.
-            flash("存储对象缺失，为安全起见禁止下载，请联系管理员", "error")
+            # Registered row with no object bytes (e.g. damaged old volume).
+            # Fail closed, but keep the ID and lineage for traceability.
+            flash(
+                "存储对象缺失，为安全起见禁止下载，请联系管理员",
+                "error",
+            )
+            return redirect(url_for("file_detail", file_id=file_id))
+        blocker, blocker_name, _ = db.find_blocking_ancestor(conn, file_id)
+        if blocker is not None:
+            flash(
+                f"文件 {file_id} 的上游 {blocker}（{blocker_name}）"
+                "不可用（已撤销或存储对象缺失），本文件禁止下载",
+                "error",
+            )
             return redirect(url_for("file_detail", file_id=file_id))
         return send_file(path, as_attachment=True, download_name=row["filename"])
 

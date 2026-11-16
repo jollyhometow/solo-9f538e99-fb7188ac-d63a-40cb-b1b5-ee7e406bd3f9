@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import os
 import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -477,3 +479,212 @@ def test_startup_sweep_removes_orphans(tmp_path):
     # Registered object survives the sweep.
     assert os.path.isfile(
         os.path.join(config["STORAGE_DIR"], f"{raw_id}.csv"))
+
+
+# ---------------------------------------------------------------------------
+# 8. Missing objects on an old volume: unusable everywhere, lineage preserved
+# ---------------------------------------------------------------------------
+
+def _damage_object(app, file_id):
+    """Simulate an old volume where the registered row survived but bytes did."""
+    path = os.path.join(app.config["STORAGE_DIR"], f"{file_id}.csv")
+    os.unlink(path)
+    return path
+
+
+def test_missing_object_is_unavailable_in_list_detail_and_download(app, client):
+    raw_id, cln_id, sum_id = _build_chain(client)
+    _damage_object(app, cln_id)
+
+    # List: the damaged row is not presented as downloadable.
+    listing = client.get("/").get_data(as_text=True)
+    assert "对象缺失" in listing
+
+    # Detail: explicitly marked unavailable.
+    detail = client.get(f"/files/{cln_id}").get_data(as_text=True)
+    assert "存储对象缺失" in detail and "下载已停用" in detail
+
+    # Download: refused (redirect, never a 200 body).
+    resp = client.get(f"/files/{cln_id}/download", follow_redirects=False)
+    assert resp.status_code == 302
+
+
+def test_missing_object_blocks_all_descendants(app, client):
+    raw_id, cln_id, sum_id = _build_chain(client)
+    _damage_object(app, raw_id)
+
+    for fid in (cln_id, sum_id):
+        resp = client.get(f"/files/{fid}/download", follow_redirects=False)
+        assert resp.status_code == 302
+        detail = client.get(f"/files/{fid}").get_data(as_text=True)
+        assert "对象缺失" in detail
+
+    listing = client.get("/").get_data(as_text=True)
+    assert "依赖阻断" in listing
+
+
+def test_missing_object_parent_rejected_but_id_and_lineage_kept(app, client):
+    raw_id, cln_id, sum_id = _build_chain(client)
+    _damage_object(app, raw_id)
+
+    # Registering a new derivation on the damaged parent must be rejected.
+    resp = _upload(client, "summary", parent_ids=sum_id)
+    assert "不可用" in resp.get_data(as_text=True)
+
+    # The damaged file is still listed with its ID, and its edges are intact.
+    listing = client.get("/").get_data(as_text=True)
+    assert raw_id in listing
+    conn = sqlite3.connect(app.config["DATABASE"])
+    parents = conn.execute(
+        "SELECT parent_id FROM dependencies WHERE child_id=?", (cln_id,)
+    ).fetchall()
+    children = conn.execute(
+        "SELECT child_id FROM dependencies WHERE parent_id=?", (raw_id,)
+    ).fetchall()
+    assert parents == [(raw_id,)]
+    assert {r[0] for r in children} == {cln_id}
+    conn.close()
+
+
+def test_intact_volume_and_revocation_rules_unchanged(app, client):
+    raw_id, cln_id, sum_id = _build_chain(client)
+    # Healthy files remain downloadable.
+    for fid in (raw_id, cln_id, sum_id):
+        assert client.get(f"/files/{fid}/download").status_code == 200
+    # Revoking still cascades and still requires a reason.
+    resp = client.post(f"/files/{raw_id}/revoke", data={"reason": ""},
+                       follow_redirects=True)
+    assert "请填写撤销原因" in resp.get_data(as_text=True)
+    client.post(f"/files/{raw_id}/revoke", data={"reason": "bad"})
+    for fid in (raw_id, cln_id, sum_id):
+        assert client.get(f"/files/{fid}/download",
+                          follow_redirects=False).status_code == 302
+
+
+# ---------------------------------------------------------------------------
+# 9. Cleanup cooperation: live uploads are never swept, dead debris is
+# ---------------------------------------------------------------------------
+
+def test_startup_sweep_skips_live_locked_upload(tmp_path):
+    config = {
+        "TESTING": True,
+        "DATABASE": str(tmp_path / "db.sqlite3"),
+        "STORAGE_DIR": str(tmp_path / "objects"),
+        "STAGING_DIR": str(tmp_path / "staging"),
+    }
+    app = create_app(config)
+    # A live upload (any process) holds an exclusive flock on its staging file.
+    live = os.path.join(config["STAGING_DIR"], ".upload-live-request")
+    open(live, "w").write("in flight")
+    fd = os.open(live, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        create_app(config)  # another process/startup sweeps the same volume
+        assert os.path.exists(live), "startup sweep deleted a live upload"
+    finally:
+        os.close(fd)
+    # Once the owner is gone, the leftover is eligible again.
+    create_app(config)
+    assert not os.path.exists(live)
+
+
+def test_startup_sweep_keeps_locked_promoted_object(tmp_path):
+    config = {
+        "TESTING": True,
+        "DATABASE": str(tmp_path / "db.sqlite3"),
+        "STORAGE_DIR": str(tmp_path / "objects"),
+        "STAGING_DIR": str(tmp_path / "staging"),
+    }
+    create_app(config)
+    # A live request has renamed its object into place but not yet committed.
+    promoted = os.path.join(config["STORAGE_DIR"], "RAW-0009.csv")
+    open(promoted, "w").write("promoted, awaiting commit")
+    fd = os.open(promoted, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        create_app(config)
+        assert os.path.exists(promoted), "sweep deleted an in-flight object"
+    finally:
+        os.close(fd)
+    create_app(config)
+    assert not os.path.exists(promoted)
+
+
+def test_rollback_cleanup_does_not_delete_replaced_object(app):
+    """A failed request's late cleanup must not delete bytes now owned by a
+    newer request that reused the same ID/path."""
+    from app.services import _unlink_if_owned
+
+    path = os.path.join(app.config["STORAGE_DIR"], "CLN-0001.csv")
+    os.makedirs(app.config["STORAGE_DIR"], exist_ok=True)
+    open(path, "w").write("request-A")
+    fd = os.open(path, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # Request B atomically renames its own object over the same path.
+    tmp_b = os.path.join(app.config["STORAGE_DIR"], ".upload-b")
+    open(tmp_b, "w").write("request-B")
+    os.rename(tmp_b, path)
+    try:
+        assert _unlink_if_owned(path, fd) is False
+        assert open(path).read() == "request-B"
+    finally:
+        os.close(fd)
+
+
+def test_slow_upload_does_not_block_other_upload_or_revoke(app):
+    """While one upload is mid-stream, another upload and a revoke complete."""
+    from werkzeug.datastructures import FileStorage
+
+    with app.app_context():
+        raw_id = register_file(
+            FileStorage(stream=io.BytesIO(VALID_CSV.encode()), filename="r.csv"),
+            "raw", "",
+        )
+
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowStream(io.BytesIO):
+            def read(self, n=-1):
+                started.set()
+                release.wait(10)
+                return super().read(n)
+
+        result: dict[str, object] = {}
+
+        def slow():
+            with app.app_context():
+                try:
+                    result["id"] = register_file(
+                        FileStorage(stream=SlowStream(VALID_CSV.encode()),
+                                    filename="slow.csv"),
+                        "cleaned", raw_id,
+                    )
+                except ServiceError as exc:
+                    result["rejected"] = str(exc)
+
+        t = threading.Thread(target=slow)
+        t.start()
+        assert started.wait(10)
+
+        # Other work proceeds while the slow upload is still blocked.
+        with app.app_context():
+            other = register_file(
+                FileStorage(stream=io.BytesIO(VALID_CSV.encode()),
+                            filename="other.csv"),
+                "raw", "",
+            )
+            revoke_file(raw_id, "revoked during slow upload")
+        assert other == "RAW-0002"
+
+        # The slow upload was racing the revoke; it must either be rejected or,
+        # if registered, be unavailable.  It must never crash or corrupt state.
+        release.set()
+        t.join(15)
+        assert not t.is_alive()
+        conn = db.get_db()
+        if "id" in result:
+            assert db.is_available(conn, result["id"]) is False
+        else:
+            assert "已被撤销" in str(result.get("rejected", ""))
+        assert db.is_available(conn, raw_id) is False

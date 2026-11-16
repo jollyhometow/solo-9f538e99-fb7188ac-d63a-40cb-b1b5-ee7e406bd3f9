@@ -79,8 +79,11 @@ def close_db(_exc=None) -> None:
 
 def init_db() -> None:
     os.makedirs(os.path.dirname(current_app.config["DATABASE"]), exist_ok=True)
-    conn = sqlite3.connect(current_app.config["DATABASE"], isolation_level=None)
+    conn = sqlite3.connect(
+        current_app.config["DATABASE"], isolation_level=None, timeout=30
+    )
     try:
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
     finally:
@@ -137,7 +140,8 @@ WITH RECURSIVE walk(child_id, ancestor_id, depth, path) AS (
     JOIN dependencies d ON d.child_id = w.ancestor_id
 )
 SELECT w.ancestor_id, w.depth, w.path,
-       f.filename AS ancestor_filename, f.revoked AS ancestor_revoked
+       f.filename AS ancestor_filename, f.revoked AS ancestor_revoked,
+       f.stored_name AS ancestor_stored_name
 FROM walk w
 JOIN files f ON f.id = w.ancestor_id
 ORDER BY w.depth, w.ancestor_id
@@ -164,6 +168,29 @@ ORDER BY w.depth, w.descendant_id
 
 def get_file(conn: sqlite3.Connection, file_id: str) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+
+
+def object_path(row) -> str:
+    """Filesystem path of a registered object.
+
+    Accepts a ``files`` row or an ancestor-projection row (which carries
+    ``ancestor_stored_name`` instead of ``stored_name``).
+    """
+    try:
+        stored_name = row["stored_name"]
+    except (IndexError, KeyError):
+        stored_name = row["ancestor_stored_name"]
+    return os.path.join(current_app.config["STORAGE_DIR"], stored_name)
+
+
+def object_present(row) -> bool:
+    """True iff the registered object bytes are on disk.
+
+    A registered row whose object is gone ("missing object") must be treated as
+    unavailable everywhere: listing, detail, download and parent validation.
+    The row itself is never deleted, so the ID and its lineage are preserved.
+    """
+    return os.path.isfile(object_path(row))
 
 
 def list_parents(conn: sqlite3.Connection, child_id: str) -> list[sqlite3.Row]:
@@ -195,13 +222,14 @@ def find_blocking_ancestor(
 ) -> tuple[str | None, str | None, str | None]:
     """Return (blocking_ancestor_id, filename, path) or (None, None, None).
 
-    A file is blocked when any transitive ancestor is revoked.  The shallowest
-    revoked ancestor wins; ties are broken by ID for deterministic output.
+    A file is blocked when any transitive ancestor is revoked *or* is a
+    registered row whose object bytes are missing.  The shallowest blocker
+    wins; ties are broken by ID for deterministic output.
     """
     rows = conn.execute(_ANCESTORS_SQL, (file_id,)).fetchall()
     best = None
     for row in rows:
-        if row["ancestor_revoked"]:
+        if row["ancestor_revoked"] or not object_present(row):
             if best is None or (row["depth"], row["ancestor_id"]) < (
                 best["depth"],
                 best["ancestor_id"],
@@ -213,17 +241,23 @@ def find_blocking_ancestor(
 
 
 def is_available(conn: sqlite3.Connection, file_id: str) -> bool:
-    """A file is downloadable iff it is not revoked itself and no transitive
-    ancestor has been revoked."""
+    """A file is downloadable iff it is not revoked, its own object bytes are
+    present, and no transitive ancestor is revoked or missing its object."""
     row = get_file(conn, file_id)
-    if row is None or row["revoked"]:
+    if row is None or row["revoked"] or not object_present(row):
         return False
     blocker, _, _ = find_blocking_ancestor(conn, file_id)
     return blocker is None
 
 
 def blocked_by_map(conn: sqlite3.Connection) -> dict[str, str]:
-    """Map every blocked file id to the id of its nearest revoked ancestor."""
+    """Map every unusable file id to its blocking ancestor id.
+
+    Covers descendants of revoked ancestors and descendants of ancestors whose
+    object bytes are missing.  Files that are themselves revoked or whose own
+    object is missing are reported by the caller (they have no ancestor to
+    blame), so they are not included here.
+    """
     rows = conn.execute(
         """
         WITH RECURSIVE walk(child_id, ancestor_id, depth) AS (
@@ -246,7 +280,36 @@ def blocked_by_map(conn: sqlite3.Connection) -> dict[str, str]:
         cur = best.get(row["child_id"])
         if cur is None or (row["depth"], row["ancestor_id"]) < cur:
             best[row["child_id"]] = (row["depth"], row["ancestor_id"])
+    # Object-presence is filesystem state, so fold it in with the same
+    # nearest-ancestor rule.  Walking _ANCESTORS_SQL per candidate would be
+    # O(n^2); instead walk once downward from every damaged row.
+    damaged = conn.execute(
+        "SELECT * FROM files WHERE revoked = 0"
+    ).fetchall()
+    for row in damaged:
+        if object_present(row):
+            continue
+        descendants = conn.execute(
+            _DESCENDANTS_SQL, (row["id"], row["id"], row["id"])
+        ).fetchall()
+        for desc in descendants:
+            child = desc["descendant_id"]
+            if child == row["id"]:
+                continue
+            cur = best.get(child)
+            cand = (desc["depth"], row["id"])
+            if cur is None or cand < cur:
+                best[child] = cand
     return {child: pair[1] for child, pair in best.items()}
+
+
+def unavailable_self_reason(row) -> str | None:
+    """Why a file is unusable on its own account (no ancestor involved)."""
+    if row["revoked"]:
+        return "revoked"
+    if not object_present(row):
+        return "missing_object"
+    return None
 
 
 def descendant_chains(

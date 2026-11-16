@@ -6,8 +6,10 @@
   <h2>文件 <code>{{ row.id }}</code>
     {% if row.revoked %}
       <span class="badge b-rev">已撤销</span>
+    {% elif self_reason == "missing_object" %}
+      <span class="badge b-rev">存储对象缺失 · 不可用</span>
     {% elif not available %}
-      <span class="badge b-block">依赖阻断（{{ blocker }} 已撤销）</span>
+      <span class="badge b-block">依赖阻断（{{ blocker }} 已撤销/对象缺失）</span>
     {% else %}
       <span class="badge b-ok">可下载</span>
     {% endif %}
@@ -26,10 +28,14 @@
         {% else %}未撤销{% endif %}
       </td>
     </tr>
-    {% if blocker and not row.revoked %}
+    {% if blocker and not row.revoked and self_reason != "missing_object" %}
     <tr><td>阻断来源</td>
-      <td>上游 <code>{{ blocker }}</code>（{{ blocker_name }}）已撤销。<br>
+      <td>上游 <code>{{ blocker }}</code>（{{ blocker_name }}）不可用（已撤销或存储对象缺失）。<br>
         阻断路径：<code>{{ blocker_path }}</code></td>
+    </tr>
+    {% elif self_reason == "missing_object" %}
+    <tr><td>阻断来源</td>
+      <td>本文件的存储对象缺失，记录与血缘保留但不可下载；其派生物同样不可用。</td>
     </tr>
     {% endif %}
   </table>
@@ -68,10 +74,13 @@
         <tr>
           <td><a href="{{ url_for('file_detail', file_id=p.id) }}"><code>{{ p.id }}</code></a></td>
           <td>{{ kind_labels[p.kind] }}</td>
-          <td>{% if p.revoked %}<span class="badge b-rev">已撤销</span>
-              {% elif p.id in blocked_parent_ids %}<span class="badge b-block">依赖阻断</span>
-              {% else %}<span class="badge b-ok">可下载</span>{% endif %}</td>
-        </tr>
+          <td>
+            {% set st = parent_status.get(p.id) %}
+            {% if p.revoked %}<span class="badge b-rev">已撤销</span>
+            {% elif st == "missing_object" %}<span class="badge b-rev">对象缺失 · 不可用</span>
+            {% elif st == "blocked" %}<span class="badge b-block">依赖阻断</span>
+            {% else %}<span class="badge b-ok">可下载</span>{% endif %}
+          </td>        </tr>
         {% endfor %}
       </tbody>
     </table>
@@ -88,9 +97,13 @@
         <tr>
           <td><a href="{{ url_for('file_detail', file_id=c.id) }}"><code>{{ c.id }}</code></a></td>
           <td>{{ kind_labels[c.kind] }}</td>
-          <td>{% if c.revoked %}<span class="badge b-rev">已撤销</span>
-              {% elif c.id in blocked_child_ids %}<span class="badge b-block">依赖阻断</span>
-              {% else %}<span class="badge b-ok">可下载</span>{% endif %}</td>
+          <td>
+            {% set st = child_status.get(c.id) %}
+            {% if c.revoked %}<span class="badge b-rev">已撤销</span>
+            {% elif st == "missing_object" %}<span class="badge b-rev">对象缺失 · 不可用</span>
+            {% elif st == "blocked" %}<span class="badge b-block">依赖阻断</span>
+            {% else %}<span class="badge b-ok">可下载</span>{% endif %}
+          </td>
         </tr>
         {% endfor %}
       </tbody>
